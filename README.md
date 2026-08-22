@@ -1,98 +1,45 @@
-## Model formulation
+# Physics-Guided Permafrost Carbon Model (PGPCM)
 
-### 1. Neural parameterization
+The Physics-Guided Permafrost Carbon Model (PGPCM) combines neural-network parameterization with explicit layer-resolved carbon decomposition equations. The neural networks are used only to estimate a positive decomposition parameter `k` and a bounded temperature sensitivity `Q10`. Active-layer thickness directly determines the thawed fraction of five soil layers, while carbon emissions and remaining carbon stocks are calculated using physical equations.
 
-For each time step t, the carbon-state variable used by the decomposition network is defined as:
+This private repository accompanies the unpublished manuscript *Warming, Wetting, and Thawing Compound to Increase Permafrost Carbon Release Risk on the Tibetan Plateau* and provides the model implementation for reproducibility. The code remains under development and verification until the manuscript is published.
 
-```text
-S_t = C_1,t + C_2,t + C_3,t
+The repository includes:
+
+* two-stage hyperparameter search;
+* 5-fold cross-validation and out-of-fold (OOF) prediction;
+* full-data training and single-run inference;
+* annual historical reconstruction of carbon stocks;
+* recursive projection of future carbon emissions and carbon stocks;
+* eight combinations of fixed and changing drivers;
+* decomposition of the main and interaction effects of MAT, AP, and ALT.
+
+The repository does not include observational data, fitted model weights, checkpoints, manuscript results, or figures.
+
+## Installation
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[test]"
+pgpcm --help
 ```
 
-The neural network first produces an unconstrained output:
+## Common commands
 
-```text
-u_k,t = MLP_k(S_t, MAT_t, AP_t)
+```bash
+pgpcm validate-data --config configs/example_config.yaml
+pgpcm tune --config configs/paper_config.yaml
+pgpcm train-cv --config configs/paper_config.yaml
+pgpcm predict --config configs/example_config.yaml
+pgpcm invert-history --config configs/example_config.yaml
+pgpcm project-future --config configs/example_config.yaml
+pgpcm counterfactual --config configs/example_config.yaml
+pgpcm decompose --input outputs/counterfactual/counterfactual_annual.csv
 ```
 
-The decomposition parameter is constrained to be positive using the Softplus transformation:
+Please read `docs/data_format.md` before running the model. All file paths must be specified by the user through configuration files; the code does not depend on any fixed local directory.
 
-```text
-k_t = log[1 + exp(u_k,t)] + epsilon
-```
+## Citation and license
 
-where `epsilon > 0` ensures that the decomposition parameter remains strictly positive.
-
-The second neural network produces:
-
-```text
-u_Q,t = MLP_Q(AP_t, pH)
-```
-
-Temperature sensitivity is then constrained using a sigmoid transformation:
-
-```text
-Q10_t = 1 + 4 / [1 + exp(-u_Q,t)]
-```
-
-which ensures:
-
-```text
-1 < Q10_t < 5
-```
-
-The neural networks therefore estimate physically constrained model parameters rather than predicting carbon emissions directly.
-
-### 2. Soil-layer structure and thaw constraint
-
-The soil carbon pool is divided into five depth intervals:
-
-| Layer | Depth interval |
-| --- | --- |
-| 1 | 0-1 m |
-| 2 | 1-2 m |
-| 3 | 2-3 m |
-| 4 | 3-6 m |
-| 5 | 6-10 m |
-
-For layer `i`, `z_i^-` and `z_i^+` denote the upper and lower depth boundaries of the layer.
-
-The thawed fraction is determined directly from active-layer thickness (ALT):
-
-```text
-                 0,                              ALT_t <= z_i^-
-
-f_i(ALT_t) =     (ALT_t - z_i^-) /
-                 (z_i^+ - z_i^-),                z_i^- < ALT_t < z_i^+
-
-                 1,                              ALT_t >= z_i^+
-```
-
-A completely frozen layer therefore has a thawed fraction of zero. A partially thawed layer contributes in proportion to its thawed thickness, whereas a fully thawed layer has a thawed fraction of one.
-
-### 3. Layer-resolved carbon decomposition
-
-For each layer `i = 1, ..., 5`, the effective decomposition intensity is:
-
-```text
-lambda_i,t = f_i(ALT_t) * k_t * Q10_t^(MAT_t / 10)
-```
-
-Annual carbon release from layer `i` is:
-
-```text
-R_i,t = C_i,t * [1 - exp(-lambda_i,t)]
-```
-
-The remaining carbon stock is updated recursively as:
-
-```text
-C_i,t+1 = C_i,t * exp(-lambda_i,t)
-```
-
-Total carbon release at time `t` is:
-
-```text
-R_t = sum(R_i,t),  i = 1, ..., 5
-```
-
-This architecture explicitly separates parameter learning from process simulation. The neural networks estimate `k` and `Q10`, whereas thaw exposure, carbon release, and carbon-stock evolution are governed by the physical equations above.
+The manuscript has not yet been published, so no DOI or formal citation information is currently available. No software license is granted at this stage. A license, versioned release, and citation information will be added before the repository is made public.
