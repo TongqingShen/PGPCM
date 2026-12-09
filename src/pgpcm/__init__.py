@@ -1,6 +1,3 @@
-"""Physics-Guided Permafrost Carbon Model (PGPCM)."""
-
-from .model import PGPCM, PGPCMOutput, compute_thaw_fraction
-
-__all__ = ["PGPCM", "PGPCMOutput", "compute_thaw_fraction"]
-__version__ = "0.1.0"
+"""Physics-Guided Permafrost Carbon Model."""
+from .model import load_model_for_inference
+from .projection import advance, baseline_parameters, simulate_years

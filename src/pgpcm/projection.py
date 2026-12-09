@@ -1,231 +1,104 @@
-from __future__ import annotations
-
+"""PGPCM annual carbon update on a fixed, ordered set of baseline pixels."""
+from dataclasses import dataclass
+import json
 from pathlib import Path
-from typing import Any, Iterable
-
 import numpy as np
-import pandas as pd
 import torch
+from .model import compute_f_tensor, minmax_scale_fixed
 
-from .data import load_baseline_table, load_driver_table, load_manifest, read_table, require_columns
-from .model import PGPCM, load_checkpoint, select_device
+CONFIG=Path(__file__).with_name('carbon_input.json')
+def configured_alpha():
+    return float(json.loads(CONFIG.read_text())['alpha'])
 
+@torch.inference_mode()
+def rates(model,alt,mat,ap,k,ph):
+    """Compute the five thaw-constrained decomposition rates for one year."""
+    device=next(model.parameters()).device
+    def column(v):return torch.as_tensor(np.require(v, requirements=['W']),dtype=torch.float32,device=device).reshape(-1,1)
+    def scale(v,name):return minmax_scale_fixed(column(v),model.minmax[name]['min'],model.minmax[name]['max'])
+    f=compute_f_tensor(column(alt).clamp(0,10))
+    q=1+4*model.sigmoid(model.mlp_q(torch.cat([scale(ap,'AP'),scale(ph,'pH')],dim=1)))
+    lam=f*column(k)*torch.pow(q,column(mat)/10)
+    return lam.cpu().numpy(),q.flatten().cpu().numpy()
 
-STOCK_COLUMNS = [f"C{i}" for i in range(1, 6)]
-EMISSION_COLUMNS = [f"emissions_L{i}" for i in range(1, 6)]
-REMAINING_COLUMNS = [f"stocks_L{i}" for i in range(1, 6)]
+@dataclass
+class YearResult:
+    start:np.ndarray
+    end:np.ndarray
+    respiration:np.ndarray
+    input_mass:np.ndarray
+    @property
+    def rh_total(self):return self.respiration.sum(axis=1)
+    @property
+    def net_loss(self):return self.rh_total-self.input_mass
+    @property
+    def delta_soc(self):return self.input_mass-self.rh_total
 
+def advance(stock,lam,npp,alpha=None):
+    """One year, kg C/m2. NaN represents unavailable data, zero is physical."""
+    alpha=configured_alpha() if alpha is None else float(alpha)
+    if not np.isfinite(alpha) or alpha<0:raise ValueError("invalid alpha")
+    c=np.asarray(stock,dtype=np.float64)
+    x=np.asarray(lam,dtype=np.float64)
+    n=np.asarray(npp,dtype=np.float64)
+    if c.ndim!=2 or c.shape[1]!=5 or c.shape!=x.shape or n.shape!=(len(c),):
+        raise ValueError("expected matching (pixels,5) layers and (pixels,) NPP")
+    if np.any(c<0) or np.any(x<0) or np.any(n<0):raise ValueError("negative stock, rate or NPP")
+    valid=np.isfinite(c).all(1)&np.isfinite(x).all(1)
+    if alpha:valid &= np.isfinite(n)
+    incoming=n*alpha if alpha else np.zeros_like(n)
+    old_loss=-np.expm1(-x)
+    a=x[:,0]
+    retained=np.divide(old_loss[:,0],a,out=np.ones_like(a),where=a!=0)
+    # Newly added carbon respired within this year. Series avoids 1 - retained cancellation.
+    emitted=1-retained
+    small=a<1e-4
+    z=a[small]
+    emitted[small]=z*(0.5+z*(-1/6+z*(1/24-z/120)))
+    end=c*np.exp(-x)
+    end[:,0]+=incoming*retained
+    rh=c*old_loss
+    rh[:,0]+=incoming*emitted
+    end[~valid]=np.nan;rh[~valid]=np.nan;incoming[~valid]=np.nan
+    return YearResult(c,end,rh,incoming)
 
-def _to_column(values: np.ndarray, device: torch.device) -> torch.Tensor:
-    return torch.tensor(values, dtype=torch.float32, device=device).reshape(-1, 1)
+def regional(result,area):
+    """Area in m2, totals in kg C; include completeness with every total."""
+    weights=np.asarray(area,dtype=float)
+    if weights.shape!=result.input_mass.shape or not np.all(np.isfinite(weights)&(weights>0)):
+        raise ValueError("invalid areas")
+    good=np.isfinite(result.input_mass)
+    def total(v):return np.sum(weights[good]*v[good]) if good.any() else np.nan
+    return dict(valid_pixels=int(good.sum()),missing_pixels=int((~good).sum()),valid_area_m2=weights[good].sum(),
+                rh_kg=total(result.rh_total),input_kg=total(result.input_mass),
+                net_loss_kg=total(result.net_loss),delta_soc_kg=total(result.delta_soc))
 
-
-@torch.no_grad()
-def compute_baseline_parameters(
-    model: PGPCM,
-    baseline: pd.DataFrame,
-    device: torch.device,
-    chunk_size: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """从基线状态计算固定 k*，并返回碳库、pH 和格点编号。"""
-    stocks = baseline[STOCK_COLUMNS].to_numpy(dtype=np.float32)
-    mat = baseline["MAT"].to_numpy(dtype=np.float32)
-    ap = baseline["AP"].to_numpy(dtype=np.float32)
-    k_star = np.empty(len(baseline), dtype=np.float32)
-    model.eval()
-    for start in range(0, len(baseline), int(chunk_size)):
-        end = min(start + int(chunk_size), len(baseline))
-        stock_tensor = torch.tensor(stocks[start:end], dtype=torch.float32, device=device)
-        k_star[start:end] = (
-            model.estimate_k(stock_tensor, _to_column(mat[start:end], device), _to_column(ap[start:end], device))
-            .cpu()
-            .numpy()
-            .reshape(-1)
-        )
-    return (
-        stocks,
-        k_star,
-        baseline["pH"].to_numpy(dtype=np.float32),
-        baseline["grid_id"].to_numpy(),
-    )
-
-
-@torch.no_grad()
-def forward_year(
-    model: PGPCM,
-    stocks: np.ndarray,
-    alt: np.ndarray,
-    mat: np.ndarray,
-    ap: np.ndarray,
-    k_star: np.ndarray,
-    ph0: np.ndarray,
-    *,
-    device: torch.device,
-    chunk_size: int,
-    surface_input_ratio: float = 0.0,
-    apply_surface_input: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
-    """执行一年正向递推；碳输入在分解完成后加入第一层。"""
-    next_stocks = np.empty_like(stocks, dtype=np.float32)
-    emissions = np.empty_like(stocks, dtype=np.float32)
-    model.eval()
-    for start in range(0, len(stocks), int(chunk_size)):
-        end = min(start + int(chunk_size), len(stocks))
-        output = model.process_with_parameters(
-            torch.tensor(stocks[start:end], dtype=torch.float32, device=device),
-            _to_column(alt[start:end], device),
-            _to_column(mat[start:end], device),
-            _to_column(ap[start:end], device),
-            _to_column(ph0[start:end], device),
-            fixed_k=_to_column(k_star[start:end], device),
-        )
-        chunk_stocks = output.remaining_stocks.cpu().numpy()
-        if apply_surface_input and surface_input_ratio > 0:
-            chunk_stocks[:, 0] *= 1.0 + float(surface_input_ratio)
-        next_stocks[start:end] = chunk_stocks
-        emissions[start:end] = output.layer_emissions.cpu().numpy()
-    return next_stocks, emissions
-
-
-def summarize_year(stocks: np.ndarray, emissions: np.ndarray) -> dict[str, float]:
-    row: dict[str, float] = {}
-    for index in range(5):
-        row[EMISSION_COLUMNS[index]] = float(emissions[:, index].sum(dtype=np.float64))
-        row[REMAINING_COLUMNS[index]] = float(stocks[:, index].sum(dtype=np.float64))
-    row["emissions_total"] = float(emissions.sum(dtype=np.float64))
-    row["stocks_total"] = float(stocks.sum(dtype=np.float64))
-    row["emissions_mean"] = float(emissions.sum(axis=1).mean(dtype=np.float64))
-    row["stocks_mean"] = float(stocks.sum(axis=1).mean(dtype=np.float64))
-    return row
+def simulate_years(model,initial,k,ph,drivers,alpha=None,start_year=2020):
+    """Stream year and same-grid arrays (MAT, AP, ALT, NPP); retain baseline row identity.
+    Yields (year, fluxes/stocks, lambda, Q10, missing variable masks) for spatial or regional output.
+    """
+    c=np.array(initial,dtype=np.float64,copy=True)
+    expected=start_year
+    for year,d in drivers:
+        if year!=expected:raise ValueError(f"expected {expected}, got {year}")
+        v={key:np.asarray(d[key],dtype=float) for key in ('MAT','AP','ALT','NPP')}
+        if any(a.shape!=(len(c),) for a in [*v.values(),np.asarray(k),np.asarray(ph)]):raise ValueError("pixel alignment")
+        missing={key:~np.isfinite(a) for key,a in v.items()}
+        lam,q=rates(model,v['ALT'],v['MAT'],v['AP'],k,ph)
+        bad=missing['ALT']|missing['MAT']|missing['AP']|~np.isfinite(k)|~np.isfinite(ph)
+        lam[bad]=np.nan
+        result=advance(c,lam,v['NPP'],alpha)
+        yield year,result,lam,q,missing
+        c=result.end
+        expected+=1
 
 
-def _add_area_units(row: dict[str, Any], cell_area_m2: float | None) -> dict[str, Any]:
-    if cell_area_m2 is None:
-        return row
-    factor = float(cell_area_m2) / 1.0e12
-    for column in EMISSION_COLUMNS + ["emissions_total"] + REMAINING_COLUMNS + ["stocks_total"]:
-        row[f"{column}_pg"] = float(row[column]) * factor
-    return row
+@torch.inference_mode()
+def baseline_parameters(model,frame):
+    cols=['C1','C2','C3','C4','C5','ALT','MAT','AP','pH']
+    x=frame[cols].to_numpy(dtype='float32', copy=True)
+    if not np.isfinite(x).all() or (x[:,:5]<0).any():raise ValueError("Invalid initial state")
+    dev=next(model.parameters()).device
+    k=np.concatenate([model(torch.as_tensor(x[j:j+65536],device=dev))[1].flatten().cpu().numpy() for j in range(0,len(x),65536)])
+    return x[:,:5].astype('float64'),k,x[:,8]
 
-
-def save_grid_state(
-    output_dir: Path,
-    prefix: str,
-    grid_ids: np.ndarray,
-    stocks: np.ndarray,
-    emissions: np.ndarray,
-) -> Path:
-    grid_dir = output_dir / "grid_outputs"
-    grid_dir.mkdir(parents=True, exist_ok=True)
-    path = grid_dir / f"{prefix}.npz"
-    np.savez_compressed(path, grid_id=grid_ids, stocks=stocks, emissions=emissions)
-    return path
-
-
-def run_prediction(config: dict[str, Any]) -> Path:
-    """对普通表格执行一次 PGPCM 推理。"""
-    section = config.get("inference", {})
-    checkpoint = section.get("checkpoint_path")
-    input_path = section.get("input_path")
-    if not checkpoint or not input_path:
-        raise ValueError("inference.checkpoint_path 和 inference.input_path 为必填项。")
-    device = select_device(config.get("device", "auto"))
-    model, _ = load_checkpoint(str(Path(checkpoint).expanduser()), device)
-    frame = read_table(input_path)
-    required = PGPCM.input_columns
-    require_columns(frame, required, "推理输入")
-    numeric = frame[required].apply(pd.to_numeric, errors="coerce")
-    if numeric.isna().any().any():
-        raise ValueError("推理输入包含缺失值或非数值。")
-    inputs = torch.tensor(numeric.to_numpy(dtype=np.float32), device=device)
-    with torch.no_grad():
-        output = model(inputs)
-    result = frame.copy()
-    result["emissions_total"] = output.total_emission.cpu().numpy().reshape(-1)
-    for index in range(5):
-        result[f"emissions_L{index + 1}"] = output.layer_emissions[:, index].cpu().numpy()
-        result[f"stocks_L{index + 1}"] = output.remaining_stocks[:, index].cpu().numpy()
-        result[f"thaw_fraction_L{index + 1}"] = output.thaw_fraction[:, index].cpu().numpy()
-    result["k"] = output.k.cpu().numpy().reshape(-1)
-    result["Q10"] = output.q10.cpu().numpy().reshape(-1)
-    result["thawed_carbon"] = output.thawed_carbon.cpu().numpy().reshape(-1)
-    output_path = Path(section.get("output_path", "outputs/predictions.csv")).expanduser().resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    result.to_csv(output_path, index=False)
-    return output_path
-
-
-def run_future_projection(config: dict[str, Any]) -> dict[str, Path]:
-    section = config["projection"]
-    device = select_device(config.get("device", "auto"))
-    model, _ = load_checkpoint(str(Path(section["checkpoint_path"]).expanduser()), device)
-    baseline = load_baseline_table(section["baseline_path"])
-    manifest = load_manifest(section["future_manifest"], future=True)
-    output_dir = Path(section["output_dir"]).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    chunk_size = int(section.get("chunk_size", 200000))
-    baseline_stocks, k_star, ph0, grid_ids = compute_baseline_parameters(
-        model, baseline, device, chunk_size
-    )
-
-    annual_path = output_dir / "annual_projection.csv"
-    partial_path = output_dir / "annual_projection.partial.csv"
-    manifest_path = output_dir / "run_manifest.csv"
-    resume = bool(section.get("resume", True))
-    if resume and manifest_path.exists() and not partial_path.exists():
-        raise FileNotFoundError("检测到运行清单但缺少未来预测 partial 文件，请关闭 resume 后重跑。")
-    rows = pd.read_csv(partial_path).to_dict("records") if resume and partial_path.exists() else []
-    manifest_rows = pd.read_csv(manifest_path).to_dict("records") if resume and manifest_path.exists() else []
-    group_columns = ["scheme", "scenario", "climate_model"]
-    completed = {
-        tuple(row[column] for column in group_columns)
-        for row in manifest_rows
-        if row.get("status") == "completed"
-    }
-    for group_key, group in manifest.groupby(group_columns, sort=True):
-        if tuple(group_key) in completed:
-            continue
-        stocks = baseline_stocks.copy()
-        years = group.sort_values("year")
-        started = pd.Timestamp.utcnow()
-        for item in years.itertuples(index=False):
-            alt = load_driver_table(item.alt_path, grid_ids)
-            mat = load_driver_table(item.mat_path, grid_ids)
-            ap = load_driver_table(item.ap_path, grid_ids)
-            stocks, emissions = forward_year(
-                model,
-                stocks,
-                alt,
-                mat,
-                ap,
-                k_star,
-                ph0,
-                device=device,
-                chunk_size=chunk_size,
-                surface_input_ratio=float(section.get("surface_input_ratio", 0.0)),
-                apply_surface_input=bool(section.get("apply_surface_input", False)),
-            )
-            row = dict(zip(group_columns, group_key))
-            row["year"] = int(item.year)
-            row.update(summarize_year(stocks, emissions))
-            rows.append(_add_area_units(row, section.get("cell_area_m2")))
-            if section.get("save_grid_outputs", False):
-                label = "_".join([str(value) for value in group_key] + [str(item.year)])
-                save_grid_state(output_dir, label, grid_ids, stocks, emissions)
-        manifest_rows.append(
-            {
-                **dict(zip(group_columns, group_key)),
-                "status": "completed",
-                "start_year": int(years["year"].min()),
-                "end_year": int(years["year"].max()),
-                "years_done": len(years),
-                "elapsed_seconds": (pd.Timestamp.utcnow() - started).total_seconds(),
-            }
-        )
-        # 每完成一个气候模式组合就保存，重启时无需重算已完成组合。
-        pd.DataFrame(rows).to_csv(partial_path, index=False)
-        pd.DataFrame(manifest_rows).to_csv(manifest_path, index=False)
-
-    pd.DataFrame(rows).to_csv(annual_path, index=False)
-    pd.DataFrame(manifest_rows).to_csv(manifest_path, index=False)
-    return {"annual_projection": annual_path, "run_manifest": manifest_path}

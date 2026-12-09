@@ -1,12 +1,11 @@
-# 不提交真实数据、模型权重、运行结果和缓存。
-data/
-outputs/
-checkpoints/
-logs/
+# Keep only the shared annual targets and the published checkpoint.
+/data/*
 *.pt
+!/src/pgpcm/weights/pgpcm_rh136.pt
 *.pth
 *.ckpt
 *.xlsx
+!/data/PGPCM_Annual_Rh.xlsx
 *.xls
 *.tif
 *.tiff
@@ -15,6 +14,10 @@ logs/
 *.npz
 *.log
 *.pid
+/QA/
+/outputs/
+/checkpoints/
+/logs/
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -1,13 +1,13 @@
 {
   "title": "Physics-Guided Permafrost Carbon Model (PGPCM)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "upload_type": "software",
   "creators": [
     {
       "name": "Shen, Tongqing"
     }
   ],
-  "description": "Physics-Guided Permafrost Carbon Model (PGPCM) accompanying the unpublished manuscript \"Warming, Wetting, and Thawing Compound to Increase Permafrost Carbon Release Risk on the Tibetan Plateau\". This archived version provides the reproducible model implementation. Detailed model formulation, experimental design, and interpretation are provided in the manuscript. Observational data, gridded forcing data, fitted weights, checkpoints, manuscript results, and figures are not included.",
+  "description": "Physics-Guided Permafrost Carbon Model (PGPCM) for the Tibetan Plateau. This version includes the annual Rh calibration data with source references, the fitted Rh-calibrated model weights, and Python code for calibration, prediction and five-layer soil carbon projections with continuous plant carbon input. The manuscript describes the model formulation and experiments.",
   "keywords": [
     "permafrost",
     "soil carbon",

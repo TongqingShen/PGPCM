@@ -1,0 +1,14 @@
+{
+  "BATCH_SIZE": 8,
+  "EPOCHS": 4000,
+  "LR": 0.0016,
+  "WEIGHT_DECAY": 1e-06,
+  "HIDDEN_K": [
+    32,
+    32
+  ],
+  "HIDDEN_Q": [
+    96,
+    64
+  ]
+}

@@ -1,344 +1,263 @@
+"""PGPCM calibration routines. Supply a prepared table of model inputs and annual Rh."""
 from __future__ import annotations
-
-from importlib.metadata import PackageNotFoundError, version
-import itertools
-import json
+import ast
 from pathlib import Path
-import platform
-import time
-from typing import Any, Iterable
-
+from typing import Any, Dict, Iterable, List
 import numpy as np
 import pandas as pd
 import torch
+from torch import nn, optim
 from sklearn.model_selection import KFold, ParameterGrid
-from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
+from . import config
+from .model import DEVICE, KiQ10LayeredModel, set_seed
 
-from .data import TRAIN_COLUMNS, load_training_table
-from .evaluation import regression_metrics
-from .model import PGPCM, save_checkpoint, select_device, set_seed
+class BaselineDataset(Dataset):
+    def __init__(self, excel_path: Path | str, sheet=0, shuffle_seed: int | None = config.SEED):
+        super().__init__()
+        df = pd.read_excel(excel_path, sheet_name=sheet)
+        missing = [c for c in config.REQUIRED_COLS if c not in df.columns]
+        if missing:
+            raise ValueError(f"Excel missing required columns: {missing}; required: {config.REQUIRED_COLS}")
+        df = df[config.REQUIRED_COLS].apply(pd.to_numeric, errors="raise").reset_index(drop=True)
+        if df.empty or not np.isfinite(df.to_numpy()).all():
+            raise ValueError("Every input row must have nine finite predictors and an annual Rh target.")
+        df["orig_index"] = np.arange(len(df), dtype=np.int64)
+        if shuffle_seed is not None:
+            df = df.sample(frac=1.0, random_state=shuffle_seed).reset_index(drop=True)
+        self.orig_index = df["orig_index"].to_numpy(dtype=np.int64)
+        self.X = torch.tensor(df[config.X_COLS].values, dtype=torch.float32)
+        self.y = torch.tensor(df["Rh_obs"].values, dtype=torch.float32).unsqueeze(1)
 
+    def __len__(self):
+        return self.X.shape[0]
 
-class TrainingDataset(Dataset):
-    def __init__(self, frame: pd.DataFrame):
-        self.inputs = torch.tensor(frame[TRAIN_COLUMNS[:-1]].to_numpy(dtype=np.float32))
-        self.targets = torch.tensor(frame["Rs_obs"].to_numpy(dtype=np.float32)).reshape(-1, 1)
-
-    def __len__(self) -> int:
-        return len(self.inputs)
-
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.inputs[index], self.targets[index]
-
-
-def _loader(dataset: Dataset, indices: np.ndarray, batch_size: int, shuffle: bool, seed: int) -> DataLoader:
-    generator = torch.Generator().manual_seed(seed)
-    return DataLoader(
-        Subset(dataset, indices.tolist()),
-        batch_size=int(batch_size),
-        shuffle=shuffle,
-        generator=generator,
-        num_workers=0,
-    )
+    def __getitem__(self, idx: int):
+        return self.X[idx], self.y[idx]
 
 
-def _train_model(
-    dataset: Dataset,
-    train_indices: np.ndarray,
-    validation_indices: np.ndarray | None,
-    model_config: dict[str, Any],
-    hyperparameters: dict[str, Any],
-    device: torch.device,
-    seed: int,
-) -> tuple[PGPCM, dict[str, float], np.ndarray, np.ndarray]:
-    set_seed(seed)
-    model_cfg = dict(model_config)
-    model_cfg["hidden_k"] = list(hyperparameters.get("hidden_k", model_cfg["hidden_k"]))
-    model_cfg["hidden_q"] = list(hyperparameters.get("hidden_q", model_cfg["hidden_q"]))
-    model = PGPCM.from_config(model_cfg).to(device)
-    train_loader = _loader(dataset, train_indices, hyperparameters["batch_size"], True, seed)
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=float(hyperparameters["learning_rate"]),
-        weight_decay=float(hyperparameters["weight_decay"]),
-    )
+def make_loader(dataset_or_subset, batch_size: int, shuffle: bool, seed: int):
+    g = torch.Generator()
+    g.manual_seed(seed)
+    return DataLoader(dataset_or_subset, batch_size=batch_size, shuffle=shuffle, generator=g, num_workers=0, drop_last=False)
+
+
+@torch.no_grad()
+def rmse(y_true, y_pred):
+    return torch.sqrt(torch.mean((y_true - y_pred) ** 2)).item()
+
+
+@torch.no_grad()
+def r2_score(y_true, y_pred):
+    ss_res = torch.sum((y_true - y_pred) ** 2)
+    ss_tot = torch.sum((y_true - torch.mean(y_true)) ** 2)
+    return (1.0 - ss_res / (ss_tot + 1e-12)).item()
+
+
+@torch.no_grad()
+def mape(y_true, y_pred):
+    return (torch.mean(torch.abs((y_true - y_pred) / (torch.abs(y_true) + 1e-12))) * 100.0).item()
+
+
+def fit_one_pass(model: nn.Module, train_loader: DataLoader, val_loader: DataLoader, epochs: int, lr: float, weight_decay: float) -> Dict[str, Any]:
     criterion = nn.MSELoss()
-    for _ in range(int(hyperparameters["epochs"])):
+    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    for _ in range(epochs):
         model.train()
-        for inputs, targets in train_loader:
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-            loss = criterion(model(inputs).total_emission, targets)
+        for X, y in train_loader:
+            X, y = X.to(DEVICE), y.to(DEVICE)
+            y_hat, _, _, _, _ = model(X)
+            loss = criterion(y_hat, y)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-
-    if validation_indices is None:
-        return model, {}, np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
-    validation_loader = _loader(dataset, validation_indices, hyperparameters["batch_size"], False, seed)
-    observed: list[np.ndarray] = []
-    predicted: list[np.ndarray] = []
     model.eval()
+    y_true_list, y_pred_list = [], []
+    val_loss = 0.0
     with torch.no_grad():
-        for inputs, targets in validation_loader:
-            prediction = model(inputs.to(device)).total_emission.cpu().numpy().reshape(-1)
-            observed.append(targets.numpy().reshape(-1))
-            predicted.append(prediction)
-    y_true = np.concatenate(observed)
-    y_pred = np.concatenate(predicted)
-    return model, regression_metrics(y_true, y_pred), y_true, y_pred
-
-
-def cross_validate(
-    frame: pd.DataFrame,
-    model_config: dict[str, Any],
-    hyperparameters: dict[str, Any],
-    *,
-    folds: int,
-    seed: int,
-    device: torch.device,
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, float]]:
-    """执行 K 折验证并返回折指标、OOF 预测和整体指标。"""
-    dataset = TrainingDataset(frame)
-    splitter = KFold(n_splits=int(folds), shuffle=True, random_state=int(seed))
-    fold_rows: list[dict[str, Any]] = []
-    oof_rows: list[dict[str, Any]] = []
-    for fold, (train_indices, validation_indices) in enumerate(splitter.split(frame), start=1):
-        _, metrics, observed, predicted = _train_model(
-            dataset,
-            train_indices,
-            validation_indices,
-            model_config,
-            hyperparameters,
-            device,
-            seed,
-        )
-        fold_rows.append({"fold": fold, "n_validation": len(validation_indices), **metrics})
-        for index, obs, pred in zip(validation_indices, observed, predicted):
-            oof_rows.append({"row_index": int(index), "fold": fold, "observed": obs, "predicted": pred})
-    oof = pd.DataFrame(oof_rows).sort_values("row_index").reset_index(drop=True)
-    overall = regression_metrics(oof["observed"].to_numpy(), oof["predicted"].to_numpy())
-    return pd.DataFrame(fold_rows), oof, overall
-
-
-def _normalise_hyperparameters(values: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "batch_size": int(values["batch_size"]),
-        "epochs": int(values["epochs"]),
-        "learning_rate": float(values["learning_rate"]),
-        "weight_decay": float(values["weight_decay"]),
-        "hidden_k": tuple(int(value) for value in values["hidden_k"]),
-        "hidden_q": tuple(int(value) for value in values["hidden_q"]),
+        for X, y in val_loader:
+            X, y = X.to(DEVICE), y.to(DEVICE)
+            y_hat, _, _, _, _ = model(X)
+            loss = criterion(y_hat, y)
+            val_loss += loss.item() * X.size(0)
+            y_true_list.append(y.cpu())
+            y_pred_list.append(y_hat.cpu())
+    y_true = torch.cat(y_true_list, dim=0)
+    y_pred = torch.cat(y_pred_list, dim=0)
+    metrics = {
+        "val_loss": val_loss / len(val_loader.dataset),
+        "val_rmse": rmse(y_true, y_pred),
+        "val_r2": r2_score(y_true, y_pred),
+        "val_mape": mape(y_true, y_pred),
+        "epoch": epochs,
     }
+    final_state = {k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in model.state_dict().items()}
+    return {"final_metrics": metrics, "final_state": final_state}
 
 
-def _score_combo(
-    frame: pd.DataFrame,
-    model_config: dict[str, Any],
-    combo: dict[str, Any],
-    folds: int,
-    seed: int,
-    device: torch.device,
-) -> dict[str, Any]:
-    fold_metrics, _, overall = cross_validate(
-        frame, model_config, combo, folds=folds, seed=seed, device=device
-    )
-    row: dict[str, Any] = {**combo, **{f"oof_{key}": value for key, value in overall.items()}}
-    for metric in ["r2", "r", "rmse", "bias", "mape"]:
-        row[f"fold_{metric}_mean"] = float(fold_metrics[metric].mean())
-        row[f"fold_{metric}_std"] = float(fold_metrics[metric].std(ddof=1))
-    return row
-
-
-def _jsonable_row(row: dict[str, Any]) -> dict[str, Any]:
-    result = dict(row)
-    result["hidden_k"] = json.dumps(list(result["hidden_k"]))
-    result["hidden_q"] = json.dumps(list(result["hidden_q"]))
-    return result
-
-
-def _combo_key(combo: dict[str, Any]) -> tuple[Any, ...]:
-    normalized = _normalise_hyperparameters(combo)
+def loaders_from_indices(dataset: Dataset, train_idx: np.ndarray, val_idx: np.ndarray, batch_size: int, seed: int):
+    train_subset = Subset(dataset, train_idx.tolist())
+    val_subset = Subset(dataset, val_idx.tolist())
     return (
-        normalized["batch_size"],
-        normalized["epochs"],
-        normalized["learning_rate"],
-        normalized["weight_decay"],
-        normalized["hidden_k"],
-        normalized["hidden_q"],
+        make_loader(train_subset, batch_size=batch_size, shuffle=True, seed=seed),
+        make_loader(val_subset, batch_size=batch_size, shuffle=False, seed=seed),
     )
 
 
-def _load_partial_search(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    frame = pd.read_csv(path)
-    rows: list[dict[str, Any]] = []
-    for row in frame.to_dict("records"):
-        for name in ["hidden_k", "hidden_q"]:
-            value = row[name]
-            if isinstance(value, str):
-                row[name] = tuple(json.loads(value))
-        rows.append(row)
-    return rows
-
-
-def run_two_stage_search(config: dict[str, Any]) -> dict[str, Path]:
-    """执行论文采用的两阶段超参数搜索，并完整记录选择过程。"""
-    training = config["training"]
-    search = training.get("search")
-    if not search:
-        raise ValueError("配置中缺少 training.search。")
-    frame = load_training_table(training["data_path"], sheet=training.get("sheet", 0))
-    output_dir = Path(training["output_dir"]).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    device = select_device(config.get("device", "auto"))
-    folds = int(training.get("folds", 5))
-    seed = int(config.get("seed", 42))
-
-    resume = bool(search.get("resume", True))
-    stage1_partial = output_dir / "stage1_results.partial.csv"
-    stage1_rows = _load_partial_search(stage1_partial) if resume else []
-    completed_stage1 = {_combo_key(row) for row in stage1_rows}
-    fixed_architecture = {
-        "hidden_k": search["stage1"]["hidden_k"],
-        "hidden_q": search["stage1"]["hidden_q"],
-    }
-    stage1_grid = {key: value for key, value in search["stage1"].items() if key not in fixed_architecture}
-    for candidate in ParameterGrid(stage1_grid):
-        combo = _normalise_hyperparameters({**candidate, **fixed_architecture})
-        if _combo_key(combo) in completed_stage1:
-            continue
-        stage1_rows.append(_score_combo(frame, config["model"], combo, folds, seed, device))
-        pd.DataFrame([_jsonable_row(row) for row in stage1_rows]).to_csv(
-            stage1_partial, index=False
+def combo_key(combo: Dict[str, Any]) -> str:
+    return repr(
+        (
+            int(combo["BATCH_SIZE"]),
+            float(combo["LR"]),
+            float(combo["WEIGHT_DECAY"]),
+            tuple(combo["HIDDEN_K"]),
+            tuple(combo["HIDDEN_Q"]),
+            int(combo["EPOCHS"]),
         )
-    stage1 = pd.DataFrame(stage1_rows).sort_values(["oof_r2", "oof_rmse"], ascending=[False, True])
-    stage1_export = stage1.apply(lambda row: pd.Series(_jsonable_row(row.to_dict())), axis=1)
-    stage1_export.to_csv(output_dir / "stage1_results.csv", index=False)
-
-    top_n = int(search.get("stage2_top_n", 5))
-    stage2_partial = output_dir / "stage2_results.partial.csv"
-    stage2_rows = _load_partial_search(stage2_partial) if resume else []
-    completed_stage2 = {_combo_key(row) for row in stage2_rows}
-    for _, base in stage1.head(top_n).iterrows():
-        for hidden_k, hidden_q in itertools.product(search["stage2_hidden_k"], search["stage2_hidden_q"]):
-            combo = _normalise_hyperparameters(
-                {
-                    "batch_size": base["batch_size"],
-                    "epochs": base["epochs"],
-                    "learning_rate": base["learning_rate"],
-                    "weight_decay": base["weight_decay"],
-                    "hidden_k": hidden_k,
-                    "hidden_q": hidden_q,
-                }
-            )
-            if _combo_key(combo) in completed_stage2:
-                continue
-            stage2_rows.append(_score_combo(frame, config["model"], combo, folds, seed, device))
-            pd.DataFrame([_jsonable_row(row) for row in stage2_rows]).to_csv(
-                stage2_partial, index=False
-            )
-    stage2 = pd.DataFrame(stage2_rows).drop_duplicates(
-        ["batch_size", "epochs", "learning_rate", "weight_decay", "hidden_k", "hidden_q"]
-    )
-    stage2 = stage2.sort_values(["oof_r2", "oof_rmse"], ascending=[False, True])
-    stage2.apply(lambda row: pd.Series(_jsonable_row(row.to_dict())), axis=1).to_csv(
-        output_dir / "stage2_results.csv", index=False
     )
 
-    combined = pd.concat([stage1.assign(stage="stage1"), stage2.assign(stage="stage2")], ignore_index=True)
-    combined = combined.sort_values(["oof_r2", "oof_rmse"], ascending=[False, True]).reset_index(drop=True)
-    best = _normalise_hyperparameters(combined.iloc[0].to_dict())
-    best_record = {
-        "selection_metric": "maximum OOF R2, then minimum OOF RMSE",
-        "seed": seed,
-        "folds": folds,
-        "best_hyperparameters": best,
-        "best_metrics": {key: float(combined.iloc[0][key]) for key in combined.columns if key.startswith("oof_")},
-    }
-    (output_dir / "best_parameters.json").write_text(
-        json.dumps(best_record, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    combined.apply(lambda row: pd.Series(_jsonable_row(row.to_dict())), axis=1).to_csv(
-        output_dir / "all_search_results.csv", index=False
-    )
-    return {
-        "stage1": output_dir / "stage1_results.csv",
-        "stage2": output_dir / "stage2_results.csv",
-        "combined": output_dir / "all_search_results.csv",
-        "best": output_dir / "best_parameters.json",
-    }
+
+def normalise_combo_types(row: Dict[str, Any]) -> Dict[str, Any]:
+    combo = dict(row)
+    combo["BATCH_SIZE"] = int(combo["BATCH_SIZE"])
+    combo["LR"] = float(combo["LR"])
+    combo["WEIGHT_DECAY"] = float(combo["WEIGHT_DECAY"])
+    combo["HIDDEN_K"] = tuple(combo["HIDDEN_K"]) if not isinstance(combo["HIDDEN_K"], str) else tuple(ast.literal_eval(combo["HIDDEN_K"]))
+    combo["HIDDEN_Q"] = tuple(combo["HIDDEN_Q"]) if not isinstance(combo["HIDDEN_Q"], str) else tuple(ast.literal_eval(combo["HIDDEN_Q"]))
+    combo["EPOCHS"] = int(combo["EPOCHS"])
+    return combo
 
 
-def _package_versions() -> dict[str, str]:
-    versions: dict[str, str] = {"python": platform.python_version(), "platform": platform.platform()}
-    for package in ["numpy", "pandas", "scikit-learn", "torch", "PyYAML"]:
-        try:
-            versions[package] = version(package)
-        except PackageNotFoundError:
-            versions[package] = "not-installed"
-    return versions
+def make_grid(param_grid: Dict[str, List[Any]] | Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if isinstance(param_grid, dict):
+        return [normalise_combo_types(combo) for combo in ParameterGrid(param_grid)]
+    return [normalise_combo_types(combo) for combo in param_grid]
 
 
-def run_train_cv(config: dict[str, Any]) -> dict[str, Path]:
-    training = config["training"]
-    frame = load_training_table(training["data_path"], sheet=training.get("sheet", 0))
-    output_dir = Path(training["output_dir"]).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_dir = output_dir / "checkpoints"
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    device = select_device(config.get("device", "auto"))
-    seed = int(config.get("seed", 42))
-    folds = int(training.get("folds", 5))
-    hyperparameters = _normalise_hyperparameters(
-        {
-            "batch_size": training["batch_size"],
-            "epochs": training["epochs"],
-            "learning_rate": training["learning_rate"],
-            "weight_decay": training["weight_decay"],
-            "hidden_k": config["model"]["hidden_k"],
-            "hidden_q": config["model"]["hidden_q"],
+def evaluate_combo_one_split_seed(
+    excel_path: Path | str,
+    sheet,
+    combo: Dict[str, Any],
+    split_seed: int,
+    train_seed: int,
+    combo_rank: int | None = None,
+) -> tuple[List[Dict[str, Any]], pd.DataFrame]:
+    combo = normalise_combo_types(combo)
+    dataset = BaselineDataset(excel_path, sheet=sheet, shuffle_seed=split_seed)
+    kf = KFold(n_splits=config.KFOLDS, shuffle=True, random_state=split_seed)
+    seed_fold_rows: List[Dict[str, Any]] = []
+    seed_oof_rows: List[pd.DataFrame] = []
+    for fi, (tr_idx, va_idx) in enumerate(kf.split(range(len(dataset))), 1):
+        set_seed(train_seed)
+        train_loader, val_loader = loaders_from_indices(dataset, tr_idx, va_idx, combo["BATCH_SIZE"], train_seed)
+        model = KiQ10LayeredModel(hidden_k=combo["HIDDEN_K"], hidden_q=combo["HIDDEN_Q"], k_features=config.K_FEATURES, minmax_cfg=config.MIN_MAX).to(DEVICE)
+        out = fit_one_pass(model, train_loader, val_loader, int(combo["EPOCHS"]), combo["LR"], combo["WEIGHT_DECAY"])
+        model.load_state_dict(out["final_state"])
+        model.eval()
+        y_true_all, y_pred_all = [], []
+        with torch.no_grad():
+            for X, y in val_loader:
+                y_hat, _, _, _, _ = model(X.to(DEVICE))
+                y_true_all.append(y.cpu().numpy().reshape(-1))
+                y_pred_all.append(y_hat.cpu().numpy().reshape(-1))
+        y_true_all = np.concatenate(y_true_all, axis=0)
+        y_pred_all = np.concatenate(y_pred_all, axis=0)
+        y_true_t = torch.tensor(y_true_all).view(-1, 1)
+        y_pred_t = torch.tensor(y_pred_all).view(-1, 1)
+        fold_row = {
+            "split_seed": split_seed,
+            "train_seed": train_seed,
+            "fold": fi,
+            "n_train": int(len(tr_idx)),
+            "n_val": int(len(va_idx)),
+            "val_loss": out["final_metrics"]["val_loss"],
+            "MAE": float(np.abs(y_true_all - y_pred_all).mean()),
+            "RMSE": rmse(y_true_t, y_pred_t),
+            "R2": r2_score(y_true_t, y_pred_t),
+            "MAPE": mape(y_true_t, y_pred_t),
+            **combo,
         }
-    )
-    fold_metrics, oof, overall = cross_validate(
-        frame, config["model"], hyperparameters, folds=folds, seed=seed, device=device
-    )
-    fold_path = output_dir / "fold_metrics.csv"
-    oof_path = output_dir / "oof_predictions.csv"
-    fold_metrics.to_csv(fold_path, index=False)
-    oof.to_csv(oof_path, index=False)
+        if combo_rank is not None:
+            fold_row = {"combo_rank": combo_rank, **fold_row}
+        seed_fold_rows.append(fold_row)
+        true_indices = dataset.orig_index[va_idx] if hasattr(dataset, "orig_index") else va_idx
+        oof_data = {
+            "split_seed": split_seed,
+            "train_seed": train_seed,
+            "index": true_indices,
+            "fold": fi,
+            "Rh_obs": y_true_all,
+            "Rh_pred": y_pred_all,
+        }
+        if combo_rank is not None:
+            oof_data = {"combo_rank": combo_rank, **oof_data}
+        seed_oof_rows.append(pd.DataFrame(oof_data))
+        rank_text = f"combo {combo_rank:02d} | " if combo_rank is not None else ""
+        print(f"  {rank_text}fold {fi:02d} | ValLoss={fold_row['val_loss']:.6f}, RMSE={fold_row['RMSE']:.6f}, R2={fold_row['R2']:.4f}, MAPE={fold_row['MAPE']:.2f}%")
+    return seed_fold_rows, pd.concat(seed_oof_rows, axis=0)
 
-    dataset = TrainingDataset(frame)
-    all_indices = np.arange(len(dataset))
-    model, _, _, _ = _train_model(
-        dataset, all_indices, None, config["model"], hyperparameters, device, seed
-    )
-    metadata = {
-        "model_name": "Physics-Guided Permafrost Carbon Model (PGPCM)",
-        "created_unix_time": time.time(),
-        "n_samples": len(frame),
-        "seed": seed,
-        "folds": folds,
-        "hyperparameters": hyperparameters,
-        "oof_metrics": overall,
-        "versions": _package_versions(),
-    }
-    checkpoint_path = checkpoint_dir / "pgpcm_model.pt"
-    # checkpoint 只记录重建模型所需信息，不写入用户的数据路径。
-    checkpoint_config = {
-        "model": config["model"],
-        "seed": seed,
-        "training": hyperparameters,
-    }
-    save_checkpoint(str(checkpoint_path), model, checkpoint_config, metadata)
-    metadata_path = output_dir / "training_record.json"
-    metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def summarise_seed_fold_rows(seed_fold_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {
-        "checkpoint": checkpoint_path,
-        "fold_metrics": fold_path,
-        "oof_predictions": oof_path,
-        "training_record": metadata_path,
+        "cv_val_loss_mean": float(np.mean([row["val_loss"] for row in seed_fold_rows])),
+        "cv_rmse_mean": float(np.mean([row["RMSE"] for row in seed_fold_rows])),
+        "cv_r2_mean": float(np.mean([row["R2"] for row in seed_fold_rows])),
+        "cv_mape_mean": float(np.mean([row["MAPE"] for row in seed_fold_rows])),
+        "min_fold_r2": float(np.min([row["R2"] for row in seed_fold_rows])),
+        "min_r2_fold": int(seed_fold_rows[int(np.argmin([row["R2"] for row in seed_fold_rows]))]["fold"]),
     }
+
+
+def refit_on_full_data(dataset: Dataset, best_combo: Dict[str, Any], checkpoint_dir: Path | str):
+    checkpoint_dir = Path(checkpoint_dir)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    loader = make_loader(dataset, batch_size=best_combo["BATCH_SIZE"], shuffle=True, seed=config.SEED)
+    model = KiQ10LayeredModel(hidden_k=best_combo["HIDDEN_K"], hidden_q=best_combo["HIDDEN_Q"], k_features=config.K_FEATURES, minmax_cfg=config.MIN_MAX).to(DEVICE)
+    criterion = nn.MSELoss()
+    optimizer = optim.Adam(model.parameters(), lr=best_combo["LR"], weight_decay=best_combo["WEIGHT_DECAY"])
+    epochs = int(best_combo["EPOCHS"])
+    model.train()
+    for ep in range(1, epochs + 1):
+        epoch_loss = 0.0
+        for X, y in loader:
+            X, y = X.to(DEVICE), y.to(DEVICE)
+            y_hat, _, _, _, _ = model(X)
+            loss = criterion(y_hat, y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            epoch_loss += loss.item() * X.size(0)
+        if ep % 10 == 0 or ep == 1 or ep == epochs:
+            print(f"[Refit Epoch {ep:03d}] TrainLoss={epoch_loss / len(loader.dataset):.6f}")
+    save_path = checkpoint_dir / "best_k_shared_q10_model_cv.pt"
+    torch.save({"model": model.state_dict(), "config": {"HIDDEN_K": best_combo["HIDDEN_K"], "HIDDEN_Q": best_combo["HIDDEN_Q"], "EPOCHS": epochs, "SEED": config.SEED, "MIN_MAX": config.MIN_MAX, "k_shared": True, "K_FEATURES": config.K_FEATURES}}, save_path)
+    return save_path
+
+
+def build_hparam2_stage2_grid(stage1_table: pd.DataFrame, top_n: int = config.HPARAM2_STAGE2_TOP_N) -> List[Dict[str, Any]]:
+    stage2_grid: List[Dict[str, Any]] = []
+    top_rows = stage1_table.sort_values("cv_val_loss_mean").head(top_n).to_dict("records")
+    for row in top_rows:
+        base = normalise_combo_types(row)
+        for hidden_k in config.HPARAM2_STAGE2_HIDDEN_K:
+            for hidden_q in config.HPARAM2_STAGE2_HIDDEN_Q:
+                stage2_grid.append(
+                    {
+                        "BATCH_SIZE": base["BATCH_SIZE"],
+                        "LR": base["LR"],
+                        "WEIGHT_DECAY": base["WEIGHT_DECAY"],
+                        "EPOCHS": base["EPOCHS"],
+                        "HIDDEN_K": hidden_k,
+                        "HIDDEN_Q": hidden_q,
+                    }
+                )
+    deduped = {combo_key(normalise_combo_types(combo)): normalise_combo_types(combo) for combo in stage2_grid}
+    return list(deduped.values())
+
+
+def choose_best_hparam2_combo(stage1_table: pd.DataFrame, stage2_table: pd.DataFrame) -> Dict[str, Any]:
+    combined = pd.concat([stage1_table, stage2_table], axis=0, ignore_index=True)
+    combined["_complexity"] = combined["HIDDEN_K"].apply(lambda x: sum(ast.literal_eval(x) if isinstance(x, str) else x)) + combined["HIDDEN_Q"].apply(lambda x: sum(ast.literal_eval(x) if isinstance(x, str) else x))
+    combined = combined.sort_values(["cv_val_loss_mean", "cv_r2_mean", "_complexity"], ascending=[True, False, True]).reset_index(drop=True)
+    best = combined.iloc[0].drop(labels=["_complexity"]).to_dict()
+    return normalise_combo_types(best)

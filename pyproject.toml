@@ -1,24 +1,14 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pgpcm"
-version = "0.1.0"
-description = "Physics-Guided Permafrost Carbon Model"
+version = "0.2.0"
+description = "Physics-Guided Permafrost Carbon Model calibrated with annual heterotrophic respiration"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-  "numpy>=1.24",
-  "pandas>=2.0",
-  "torch>=2.0",
-  "scikit-learn>=1.2",
-  "PyYAML>=6.0",
-  "openpyxl>=3.1",
-]
-
-[project.optional-dependencies]
-test = ["pytest>=7.4"]
+dependencies = ["numpy>=1.24", "torch>=2.4", "pandas>=2.0", "scikit-learn>=1.2", "openpyxl>=3.1"]
 
 [project.scripts]
 pgpcm = "pgpcm.cli:main"
@@ -26,6 +16,6 @@ pgpcm = "pgpcm.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-q"
+[tool.setuptools.package-data]
+pgpcm = ["weights/*.pt", "parameters.json", "carbon_input.json"]
+

@@ -1,0 +1,12 @@
+{
+  "alpha": 0.7,
+  "sensitivity": [
+    0.6,
+    0.8
+  ],
+  "control": 0,
+  "dt_year": 1,
+  "input_layer": 1,
+  "npp_unit": "kg C m-2 yr-1",
+  "update": "continuous"
+}
